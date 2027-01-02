@@ -348,25 +348,47 @@ impl ShellHub {
     }
 
     /// Asks the desk `label` about its unsaved changes, or the tsunami window
-    /// about its unfinished simulations, before it closes; false when it has
-    /// none, or no page that can answer ([`Shell::ask`]).
-    /// The dirty question goes to the desk's engine, fail-closed on timeout.
+    /// about its unfinished simulations, before it closes. Returns true
+    /// whenever the desk is dirty (or the simulation is busy), regardless of
+    /// whether the page could be reached: a delivery failure must not let the
+    /// window close without confirmation. False only when the desk is known
+    /// clean. The dirty question goes to the desk's engine, fail-closed on
+    /// query error or timeout, and a shell that cannot be obtained is treated
+    /// the same way: unconfirmed is not clean.
     pub(crate) fn ask_desk(&self, label: &str) -> bool {
-        let loses = if label == TSUNAMI_WINDOW {
-            self.live.engine.tsunami().is_busy()
-        } else {
-            self.shell_for(label)
-                .is_ok_and(|shell| shell.engine.workspace_dirty().unwrap_or(true))
-        };
-        loses
-            && self
-                .shell_for(label)
-                .is_ok_and(|shell| shell.ask(label, &json!({ "type": "close_requested" })))
+        if label == TSUNAMI_WINDOW {
+            if self.live.engine.tsunami().is_busy() {
+                // Attempt delivery, but the answer does not change the
+                // outcome: busy means the window must not close unasked.
+                if let Ok(shell) = self.shell_for(label) {
+                    let _ = shell.ask(label, &json!({ "type": "close_requested" }));
+                }
+                return true;
+            }
+            return false;
+        }
+        match self.shell_for(label) {
+            Ok(shell) => {
+                if shell.engine.workspace_dirty().unwrap_or(true) {
+                    // Attempt delivery, but the answer does not change the
+                    // outcome: dirty means the window must not close unasked.
+                    let _ = shell.ask(label, &json!({ "type": "close_requested" }));
+                    return true;
+                }
+                false
+            }
+            // No shell to confirm the workspace is clean: fail-closed.
+            Err(_) => true,
+        }
     }
 
     /// Asks every desk with unsaved changes, and the tsunami window with
     /// unfinished simulations, before `what`, which waits for them
-    /// ([`Self::answered`]). Returns the desks asked; none, and nothing waits.
+    /// ([`Self::answered`]). A desk whose page cannot answer is still
+    /// retained: [`Self::ask_desk`] returns true for dirty desks regardless
+    /// of delivery, so `asked` (and [`Leaving`]) keeps dirty-unanswerable
+    /// desks until they close or the workspace is cleaned. Returns the desks
+    /// asked; none, and nothing waits.
     pub(crate) fn ask_before(&self, what: Leave) -> Vec<String> {
         // Held while asking, so no answer comes before the list is there.
         let mut leaving = lock(&self.leaving);
@@ -469,8 +491,8 @@ mod tests {
 
     /// A desk with unsaved changes is asked before it closes and before the
     /// app quits, which goes on once every desk asked has closed, or not at
-    /// all when one stays. A saved desk, and one whose page cannot answer,
-    /// is not waited for.
+    /// all when one stays. A saved desk is not waited for; a dirty desk
+    /// whose page cannot answer is still waited for, so it is not lost.
     #[test]
     fn unsaved_desks_are_asked_before_leaving() {
         let live =
@@ -535,12 +557,13 @@ mod tests {
         assert_eq!(hub.answered(&both[1]), None);
 
         // A page that took no question for a while will not take this one,
-        // until it says so or starts again.
+        // but the desk is dirty, so it is still asked and still waited for:
+        // delivery failure must not let the window close unasked.
         let long_ago = Instant::now().checked_sub(PAGE_PATIENCE * 2).unwrap();
         let hung = || lock(&pages[0].1.unheard).insert(both[0].clone(), long_ago);
         hung();
-        assert!(!hub.ask_desk(&both[0]));
-        assert_eq!(hub.ask_before(Leave::Quit), both[1..]);
+        assert!(hub.ask_desk(&both[0]));
+        assert_eq!(hub.ask_before(Leave::Quit), both);
         pages[0].1.heard(&both[0]);
         assert!(hub.ask_desk(&both[0]));
         hung();
@@ -548,10 +571,48 @@ mod tests {
         pages[0].1.subscribe_events(&both[0], page).unwrap();
         assert!(hub.ask_desk(&both[0]));
 
-        // Without a page there is nobody to ask.
+        // Without a page there is nobody to ask, but the desk is still dirty,
+        // so closing is still prevented and a quit still waits for it.
         lock(&pages[0].1.notices).clear();
-        assert!(!hub.ask_desk(&both[0]));
-        assert_eq!(hub.ask_before(Leave::Quit), both[1..]);
+        assert!(hub.ask_desk(&both[0]));
+        assert_eq!(hub.ask_before(Leave::Quit), both);
+        hub.stay();
+    }
+
+    /// A dirty desk whose page never hears stays in `Leaving` when a quit is
+    /// asked: `ask_before` must not drop it just because delivery failed.
+    /// Once the workspace is cleaned, a quit may proceed.
+    #[test]
+    fn dirty_unheard_desk_stays_in_leaving() {
+        let live =
+            Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("live starts"));
+        let hub = ShellHub::new(live, None, None);
+        let (label, shell) = hub.create_manual_shell().expect("manual starts");
+        assert_eq!(shell.engine.send(EngineCommand::NewEvent), Ok(()));
+        assert_eq!(
+            shell.engine.send(EngineCommand::PlacePick {
+                nslc: Nslc::new("TW", "NACB", "", "BHZ"),
+                phase: Phase::P,
+                time: 1.7e9 - 1000.0,
+            }),
+            Ok(())
+        );
+        let long_ago = Instant::now().checked_sub(PAGE_PATIENCE * 2).unwrap();
+        lock(&shell.unheard).insert(label.clone(), long_ago);
+        assert!(
+            hub.ask_desk(&label),
+            "dirty desk is asked even when unheard"
+        );
+        assert_eq!(hub.ask_before(Leave::Quit), [label.clone()]);
+        assert_eq!(
+            lock(&hub.leaving).as_ref().map(|l| l.asked.clone()),
+            Some(vec![label.clone()])
+        );
+        // Cleaning the workspace removes the reason to wait.
+        assert_eq!(shell.engine.send(EngineCommand::ClearWorkspace), Ok(()));
+        assert_eq!(hub.ask_before(Leave::Quit), Vec::<String>::new());
+        assert_eq!(*lock(&hub.leaving), None);
+        hub.shutdown_all();
     }
 
     /// The tsunami window uses the live engine. It is asked like a desk while
@@ -613,7 +674,8 @@ mod tests {
 
     /// While the forwarder is paused, a real edit stays out of the retained
     /// notices; once disarmed, the edit reaches the retained notices. The
-    /// desk is not asked here because no page can answer.
+    /// desk is dirty, so `ask_desk` retains it even though no page can
+    /// answer.
     #[test]
     fn paused_forwarder_keeps_an_edit_out_of_the_retained_notices() {
         let live =
@@ -641,7 +703,7 @@ mod tests {
             })
         };
         assert!(!retained_dirty(), "retained must stay clean while paused");
-        assert!(!hub.ask_desk(&label), "no page can answer");
+        assert!(hub.ask_desk(&label), "dirty desk is retained even when no page can answer");
         resume_forwarder_for_test(&shell);
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && !retained_dirty() {

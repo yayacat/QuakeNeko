@@ -412,6 +412,39 @@ fn make_agent(timeout: Duration) -> ureq::Agent {
         .into()
 }
 
+/// `url` with any userinfo (`user:pass@` or `user@`) stripped from its
+/// authority, for log lines only; path, query and fragment are preserved.
+/// URLs without userinfo are returned unchanged. This mirrors
+/// `qn_store::redact_userinfo` (which removes userinfo outright rather than
+/// masking it), extended to scheme-relative `//user@host` inputs.
+pub(crate) fn redact_userinfo_for_log(url: &str) -> String {
+    let authority_start = if let Some(idx) = url.find("://") {
+        if is_url_scheme(&url[..idx]) {
+            idx + 3
+        } else {
+            // Not a scheme: treat the whole string as a bare host/path.
+            0
+        }
+    } else if url.starts_with("//") {
+        2
+    } else {
+        0
+    };
+    let rest = &url[authority_start..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if let Some(at) = rest[..authority_end].rfind('@') {
+        // Drop everything up to and including the last '@' in the authority.
+        return format!("{}{}", &url[..authority_start], &rest[at + 1..]);
+    }
+    url.to_string()
+}
+
+fn is_url_scheme(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 impl FdsnClient {
     /// A client for `base_url` (e.g. [`EARTHSCOPE_FDSN`]); 60 s timeout.
     pub fn new(base_url: &str) -> Self {
@@ -595,7 +628,7 @@ impl FdsnClient {
     }
 
     fn get(&self, url: &str, limit: u64) -> Result<Option<Vec<u8>>, FdsnError> {
-        log::debug!("GET {url}");
+        log::debug!("GET {}", redact_userinfo_for_log(url));
         let cache_key = format!("GET:{url}");
         let cached = self
             .etags
@@ -799,6 +832,38 @@ mod tests {
         c.insert("newer".into(), "e".into(), vec![10].into());
         assert!(c.get("k0").is_none());
         assert!(c.get("k1").is_some());
+    }
+
+    #[test]
+    fn log_redaction_strips_userinfo_only() {
+        assert_eq!(
+            redact_userinfo_for_log(
+                "https://user:hunter2@example.org/fdsnws/dataselect/1/query?x=1",
+            ),
+            "https://example.org/fdsnws/dataselect/1/query?x=1"
+        );
+        assert_eq!(
+            redact_userinfo_for_log("https://user@example.org/fdsnws/station/1/query"),
+            "https://example.org/fdsnws/station/1/query"
+        );
+        assert_eq!(
+            redact_userinfo_for_log("https://example.org/fdsnws/station/1/query?x=1"),
+            "https://example.org/fdsnws/station/1/query?x=1"
+        );
+        // Scheme-relative and bare-host userinfo are stripped too.
+        assert_eq!(
+            redact_userinfo_for_log("//user:pass@example.org/path"),
+            "//example.org/path"
+        );
+        assert_eq!(
+            redact_userinfo_for_log("user:pass@example.org:8443/path"),
+            "example.org:8443/path"
+        );
+        // '@' outside the authority (path/query) is untouched.
+        assert_eq!(
+            redact_userinfo_for_log("https://example.org/path@x?q=a@b"),
+            "https://example.org/path@x?q=a@b"
+        );
     }
 
     #[test]

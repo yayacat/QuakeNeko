@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use qn_core::Trace;
 
-use crate::fdsn::{EARTHSCOPE_FDSN, FdsnError, USER_AGENT};
+use crate::fdsn::{EARTHSCOPE_FDSN, FdsnError, USER_AGENT, redact_userinfo_for_log};
 
 /// The Syngine query path under an FDSN base URL.
 pub const SYNGINE_PATH: &str = "/irisws/syngine/1/query";
@@ -137,7 +137,11 @@ impl SyngineClient {
     pub fn synthetic(&self, r: &SyntheticRequest) -> Result<Vec<Vec<Trace>>, FdsnError> {
         check(r)?;
         let url = format!("{}{SYNGINE_PATH}", self.base);
-        log::debug!("POST {url}: {} receivers", r.receivers.len());
+        log::debug!(
+            "POST {}: {} receivers",
+            redact_userinfo_for_log(&url),
+            r.receivers.len()
+        );
         let mut resp = self
             .agent
             .post(&url)
